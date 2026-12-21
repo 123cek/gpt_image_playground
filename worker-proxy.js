@@ -11,6 +11,130 @@ function cors(h, request) {
 function json(obj, status, request) {
   return new Response(JSON.stringify(obj), { status, headers: cors(new Headers({ 'Content-Type': 'application/json' }), request) });
 }
+// Upstream account only supports Chat Completions (no /v1/responses, and
+// gpt-6.x models reject native tool calls there). Translate Responses API
+// requests from the Agent hybrid mode into plain Chat Completions and
+// synthesize Responses output (including function_call items) back.
+function uid(prefix) { return prefix + crypto.randomUUID().replace(/-/g, ''); }
+function partToChat(part) {
+  if (!part || typeof part !== 'object') return null;
+  if (part.type === 'input_text' || part.type === 'output_text' || part.type === 'text') {
+    return typeof part.text === 'string' && part.text ? { type: 'text', text: part.text } : null;
+  }
+  if (part.type === 'input_image' || part.type === 'image_url') {
+    const url = typeof part.image_url === 'string' ? part.image_url : part.image_url && part.image_url.url;
+    return url ? { type: 'image_url', image_url: { url } } : null;
+  }
+  if (part.type === 'refusal' && part.refusal) return { type: 'text', text: String(part.refusal) };
+  return null;
+}
+function contentToChat(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts = content.map(partToChat).filter(Boolean);
+  if (parts.every((p) => p.type === 'text')) return parts.map((p) => p.text).join('\n');
+  return parts;
+}
+function inputToMessages(input) {
+  const messages = [];
+  if (typeof input === 'string') { messages.push({ role: 'user', content: input }); return messages; }
+  if (!Array.isArray(input)) return messages;
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.type === 'function_call') {
+      let args = {};
+      try { args = JSON.parse(item.arguments || '{}'); } catch (e) { args = { raw: item.arguments }; }
+      messages.push({ role: 'assistant', content: JSON.stringify({ kind: 'tool', name: item.name, arguments: args }) });
+    } else if (item.type === 'function_call_output') {
+      const out = contentToChat(item.output);
+      if (typeof out === 'string') messages.push({ role: 'user', content: 'Tool result: ' + out });
+      else messages.push({ role: 'user', content: [{ type: 'text', text: 'Tool result:' }, ...out] });
+    } else if (item.type === 'image_generation_call') {
+      messages.push({ role: 'assistant', content: '[generated an image]' });
+    } else if (item.role) {
+      const role = item.role === 'developer' ? 'system' : item.role;
+      const content = contentToChat(item.content);
+      if (content && (typeof content !== 'string' || content.trim())) messages.push({ role, content });
+    }
+  }
+  return messages;
+}
+function parseProtocol(content) {
+  if (typeof content !== 'string') return null;
+  let s = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  const a = s.indexOf('{'); const b = s.lastIndexOf('}');
+  if (a < 0 || b <= a) return null;
+  try { const v = JSON.parse(s.slice(a, b + 1)); return v && typeof v === 'object' ? v : null; } catch (e) { return null; }
+}
+async function handleResponses(body, env, request, upstreamBase) {
+  const fnTools = (Array.isArray(body.tools) ? body.tools : []).filter((t) => t && t.type === 'function' && t.name);
+  let system = typeof body.instructions === 'string' ? body.instructions : '';
+  if (fnTools.length) {
+    system += '\n\n## Tool protocol (overrides any native tool-calling)\n'
+      + 'You cannot call tools natively. To use a tool, reply with ONLY one JSON object, no markdown fences, no extra text:\n'
+      + '{"kind":"tool","text":"brief progress note","name":"<tool name>","arguments":{...}}\n'
+      + 'To reply without a tool, reply with ONLY: {"kind":"text","text":"your reply"}\n'
+      + 'Available tools:\n' + fnTools.map((t) => '- ' + t.name + ': ' + (t.description || '') + ' Parameters JSON schema: ' + JSON.stringify(t.parameters || {})).join('\n');
+  }
+  const messages = [];
+  if (system) messages.push({ role: 'system', content: system });
+  messages.push(...inputToMessages(body.input));
+  if (!messages.some((m) => m.role === 'user')) messages.push({ role: 'user', content: 'Continue.' });
+  const model = /^gpt-6(\.\d+)?-(sol|terra|luna|astra)$/.test(body.model || '') ? body.model : 'gpt-6.1-sol';
+  const chatBody = { model, messages, stream: false };
+  if (typeof body.temperature === 'number') chatBody.temperature = body.temperature;
+  let resp;
+  try {
+    resp = await fetch(upstreamBase + '/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.SUB2API_API_KEY, 'Content-Type': 'application/json', 'Accept-Encoding': 'identity' },
+      body: JSON.stringify(chatBody),
+    });
+  } catch (e) { return json({ error: { message: 'Upstream request failed' } }, 502, request); }
+  const respText = await resp.text();
+  if (!resp.ok) {
+    return new Response(respText, { status: resp.status, headers: cors(new Headers({ 'Content-Type': 'application/json' }), request) });
+  }
+  let data = {};
+  try { data = JSON.parse(respText); } catch (e) { /* fallthrough */ }
+  const msg = data.choices && data.choices[0] && data.choices[0].message;
+  let content = '';
+  if (msg) {
+    if (typeof msg.content === 'string') content = msg.content;
+    else if (Array.isArray(msg.content)) content = msg.content.map((p) => (p && p.text) || '').join('');
+  }
+  let text = content.trim();
+  const calls = [];
+  if (fnTools.length) {
+    const parsed = parseProtocol(content);
+    if (parsed && (parsed.kind === 'tool' || parsed.kind === 'text')) {
+      text = typeof parsed.text === 'string' ? parsed.text : '';
+      if (parsed.kind === 'tool' && fnTools.some((t) => t.name === parsed.name)) {
+        calls.push({ name: parsed.name, arguments: parsed.arguments && typeof parsed.arguments === 'object' ? parsed.arguments : {} });
+      }
+    }
+  }
+  const output = [];
+  if (text) output.push({ id: uid('msg_'), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] });
+  for (const call of calls) {
+    output.push({ id: uid('fc_'), type: 'function_call', status: 'completed', name: call.name, call_id: uid('call_'), arguments: JSON.stringify(call.arguments) });
+  }
+  if (!output.length) output.push({ id: uid('msg_'), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: content || '(empty response)', annotations: [] }] });
+  const usage = data.usage ? { input_tokens: data.usage.prompt_tokens || 0, output_tokens: data.usage.completion_tokens || 0, total_tokens: data.usage.total_tokens || 0 } : undefined;
+  const final = { id: uid('resp_'), object: 'response', status: 'completed', model, output, usage };
+  if (body.stream) {
+    const events = [];
+    events.push({ type: 'response.created', response: { id: final.id, object: 'response', status: 'in_progress', model, output: [] } });
+    output.forEach((item, i) => {
+      if (item.type === 'message') events.push({ type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text });
+      events.push({ type: 'response.output_item.done', output_index: i, item });
+    });
+    events.push({ type: 'response.completed', response: final });
+    const sse = events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('');
+    return new Response(sse, { status: 200, headers: cors(new Headers({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }), request) });
+  }
+  return json(final, 200, request);
+}
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -24,19 +148,34 @@ export default {
     const auth = request.headers.get('Authorization') || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : (request.headers.get('X-Api-Key') || '');
     if (token !== env.ACCESS_PASSWORD) return json({ error: { message: 'Unauthorized: invalid access password', type: 'unauthorized' } }, 401, request);
-    const upstream = (env.UPSTREAM_BASE || UPSTREAM).replace(/\/$/, '') + path.slice(3) + url.search;
+    const upstreamBase = (env.UPSTREAM_BASE || UPSTREAM).replace(/\/$/, '');
+    if (path === '/v1/responses' && request.method === 'POST') {
+      const bodyText = await request.text();
+      let body = null;
+      try { body = JSON.parse(bodyText); } catch (e) { /* passthrough below */ }
+      const tools = body && Array.isArray(body.tools) ? body.tools : [];
+      if (body && !tools.some((t) => t && t.type === 'image_generation')) {
+        return handleResponses(body, env, request, upstreamBase);
+      }
+      const headers = new Headers({ Authorization: 'Bearer ' + env.SUB2API_API_KEY, 'Content-Type': 'application/json', 'Accept-Encoding': 'identity' });
+      let resp;
+      try { resp = await fetch(upstreamBase + '/responses' + url.search, { method: 'POST', headers, body: bodyText }); }
+      catch (e) { return json({ error: { message: 'Upstream request failed' } }, 502, request); }
+      const h = cors(new Headers(resp.headers), request);
+      for (const k of ['set-cookie', 'content-encoding', 'content-length', 'transfer-encoding', 'connection']) h.delete(k);
+      return new Response(resp.body, { status: resp.status, headers: h });
+    }
+    const upstream = upstreamBase + path.slice(3) + url.search;
     const headers = new Headers(request.headers);
-    for (const k of ['host','cookie','cf-connecting-ip','cf-ipcountry','cf-ray','cf-visitor','x-forwarded-for','x-forwarded-proto','x-real-ip','x-api-key','accept-encoding','origin','referer']) headers.delete(k);
+    for (const k of ['host', 'cookie', 'cf-connecting-ip', 'cf-ipcountry', 'cf-ray', 'cf-visitor', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip', 'x-api-key', 'accept-encoding', 'origin', 'referer']) headers.delete(k);
     headers.set('Authorization', 'Bearer ' + env.SUB2API_API_KEY);
     headers.set('Accept-Encoding', 'identity');
     const init = { method: request.method, headers, redirect: 'manual' };
     if (request.method !== 'GET' && request.method !== 'HEAD') { init.body = request.body; init.duplex = 'half'; }
     let resp;
     try { resp = await fetch(upstream, init); } catch (e) { return json({ error: { message: 'Upstream request failed' } }, 502, request); }
-    const out = new Headers(resp.headers);
-    for (const k of ['set-cookie','content-encoding','content-length','transfer-encoding','connection','access-control-allow-origin','access-control-allow-credentials']) out.delete(k);
-    cors(out, request);
-    return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: out });
-  }
+    const h = cors(new Headers(resp.headers), request);
+    for (const k of ['set-cookie', 'content-encoding', 'content-length', 'transfer-encoding', 'connection', 'access-control-allow-origin', 'access-control-allow-credentials', 'access-control-allow-methods', 'access-control-allow-headers', 'access-control-expose-headers']) h.delete(k);
+    return new Response(resp.body, { status: resp.status, headers: h });
+  },
 };
-// img-api-proxy for img.wangmeng.store
