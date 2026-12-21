@@ -24,14 +24,15 @@ export default {
     if (token !== env.ACCESS_PASSWORD) return json({ error: { message: 'Unauthorized: invalid access password', type: 'unauthorized' } }, 401);
     const upstream = (env.UPSTREAM_BASE || UPSTREAM).replace(/\/$/, '') + path.slice(3) + url.search;
     const headers = new Headers(request.headers);
-    for (const k of ['host','cookie','cf-connecting-ip','cf-ipcountry','cf-ray','cf-visitor','x-forwarded-for','x-forwarded-proto','x-real-ip','x-api-key']) headers.delete(k);
+    for (const k of ['host','cookie','cf-connecting-ip','cf-ipcountry','cf-ray','cf-visitor','x-forwarded-for','x-forwarded-proto','x-real-ip','x-api-key','accept-encoding']) headers.delete(k);
     headers.set('Authorization', 'Bearer ' + env.SUB2API_API_KEY);
+    headers.set('Accept-Encoding', 'identity');
     const init = { method: request.method, headers, redirect: 'manual' };
     if (request.method !== 'GET' && request.method !== 'HEAD') { init.body = request.body; init.duplex = 'half'; }
     let resp;
     try { resp = await fetch(upstream, init); } catch (e) { return json({ error: { message: 'Upstream request failed' } }, 502); }
     const out = new Headers(resp.headers);
-    out.delete('set-cookie');
+    for (const k of ['set-cookie','content-encoding','content-length','transfer-encoding','connection']) out.delete(k);
     cors(out);
     return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: out });
   }
