@@ -108,7 +108,7 @@ function fallbackPlan(body, request, model, fnTools, messages) {
   const lastUserIdx = input.map((it, i) => (it && it.role === 'user' ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
   const toolDoneAfterUser = input.some((it, i) => i > lastUserIdx && it && it.type === 'function_call_output');
   if (toolDoneAfterUser) return respondOutput(body, request, model, '已生成。', [], undefined);
-  const prompt = lastUser.trim();
+  const prompt = lastUser.trim();  if (prompt.startsWith('[System]')) return respondOutput(body, request, model, '图片生成失败：上游返回错误，请稍后重试。', [], undefined);
   if (!prompt || !fnTools.some((t) => t.name === 'generate_image')) {
     return respondOutput(body, request, model, '上游文本模型暂不可用，请直接描述要生成的图片。', [], undefined);
   }
