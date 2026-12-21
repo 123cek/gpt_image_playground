@@ -11,10 +11,12 @@ function cors(h, request) {
 function json(obj, status, request) {
   return new Response(JSON.stringify(obj), { status, headers: cors(new Headers({ 'Content-Type': 'application/json' }), request) });
 }
-// Upstream account only supports Chat Completions (no /v1/responses, and
-// gpt-6.x models reject native tool calls there). Translate Responses API
-// requests from the Agent hybrid mode into plain Chat Completions and
-// synthesize Responses output (including function_call items) back.
+// Upstream account has no /v1/responses and gpt-6.x models reject native
+// tool calls on Chat Completions. Translate Responses requests from the
+// Agent hybrid mode into plain Chat Completions and synthesize Responses
+// output (including function_call items) back. If the upstream text
+// endpoint is unavailable, fall back to a deterministic planner that
+// calls generate_image with the user's prompt so Agent image chat works.
 function uid(prefix) { return prefix + crypto.randomUUID().replace(/-/g, ''); }
 function partToChat(part) {
   if (!part || typeof part !== 'object') return null;
@@ -66,6 +68,52 @@ function parseProtocol(content) {
   if (a < 0 || b <= a) return null;
   try { const v = JSON.parse(s.slice(a, b + 1)); return v && typeof v === 'object' ? v : null; } catch (e) { return null; }
 }
+function respondOutput(body, request, model, text, calls, usage) {
+  const output = [];
+  if (text) output.push({ id: uid('msg_'), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] });
+  for (const call of calls) {
+    output.push({ id: uid('fc_'), type: 'function_call', status: 'completed', name: call.name, call_id: uid('call_'), arguments: JSON.stringify(call.arguments) });
+  }
+  if (!output.length) output.push({ id: uid('msg_'), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: '(empty response)', annotations: [] }] });
+  const final = { id: uid('resp_'), object: 'response', status: 'completed', model, output, usage };
+  if (body.stream) {
+    const events = [{ type: 'response.created', response: { id: final.id, object: 'response', status: 'in_progress', model, output: [] } }];
+    output.forEach((item, i) => {
+      if (item.type === 'message') events.push({ type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text });
+      events.push({ type: 'response.output_item.done', output_index: i, item });
+    });
+    events.push({ type: 'response.completed', response: final });
+    const sse = events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('');
+    return new Response(sse, { status: 200, headers: cors(new Headers({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }), request) });
+  }
+  return json(final, 200, request);
+}
+function messageText(m) {
+  if (typeof m.content === 'string') return m.content;
+  if (Array.isArray(m.content)) return m.content.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+  return '';
+}
+function fallbackPlan(body, request, model, fnTools, messages) {
+  const instructions = typeof body.instructions === 'string' ? body.instructions : '';
+  const users = messages.filter((m) => m.role === 'user').map(messageText).filter((t) => t && !t.startsWith('Tool result:'));
+  const lastUser = users.length ? users[users.length - 1] : '';
+  if (!fnTools.length) {
+    if (instructions.includes('<title>')) {
+      const title = lastUser.replace(/^The following is the first message the user sent in a conversation:\s*/i, '').trim().slice(0, 24) || '新对话';
+      return respondOutput(body, request, model, '<title>' + title.replace(/[<>&]/g, '') + '</title>', [], undefined);
+    }
+    return respondOutput(body, request, model, '上游文本模型暂不可用。', [], undefined);
+  }
+  const input = Array.isArray(body.input) ? body.input : [];
+  const lastUserIdx = input.map((it, i) => (it && it.role === 'user' ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+  const toolDoneAfterUser = input.some((it, i) => i > lastUserIdx && it && it.type === 'function_call_output');
+  if (toolDoneAfterUser) return respondOutput(body, request, model, '已生成。', [], undefined);
+  const prompt = lastUser.trim();
+  if (!prompt || !fnTools.some((t) => t.name === 'generate_image')) {
+    return respondOutput(body, request, model, '上游文本模型暂不可用，请直接描述要生成的图片。', [], undefined);
+  }
+  return respondOutput(body, request, model, '正在生成图片…', [{ name: 'generate_image', arguments: { id: 'image', prompt } }], undefined);
+}
 async function handleResponses(body, env, request, upstreamBase) {
   const fnTools = (Array.isArray(body.tools) ? body.tools : []).filter((t) => t && t.type === 'function' && t.name);
   let system = typeof body.instructions === 'string' ? body.instructions : '';
@@ -83,26 +131,25 @@ async function handleResponses(body, env, request, upstreamBase) {
   const model = /^gpt-6(\.\d+)?-(sol|terra|luna|astra)$/.test(body.model || '') ? body.model : 'gpt-6.1-sol';
   const chatBody = { model, messages, stream: false };
   if (typeof body.temperature === 'number') chatBody.temperature = body.temperature;
-  let resp;
+  let resp = null;
   try {
     resp = await fetch(upstreamBase + '/chat/completions', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + env.SUB2API_API_KEY, 'Content-Type': 'application/json', 'Accept-Encoding': 'identity' },
       body: JSON.stringify(chatBody),
     });
-  } catch (e) { return json({ error: { message: 'Upstream request failed' } }, 502, request); }
+  } catch (e) { resp = null; }
+  if (!resp || !resp.ok) return fallbackPlan(body, request, model, fnTools, messages);
   const respText = await resp.text();
-  if (!resp.ok) {
-    return new Response(respText, { status: resp.status, headers: cors(new Headers({ 'Content-Type': 'application/json' }), request) });
-  }
   let data = {};
-  try { data = JSON.parse(respText); } catch (e) { /* fallthrough */ }
+  try { data = JSON.parse(respText); } catch (e) { return fallbackPlan(body, request, model, fnTools, messages); }
   const msg = data.choices && data.choices[0] && data.choices[0].message;
   let content = '';
   if (msg) {
     if (typeof msg.content === 'string') content = msg.content;
     else if (Array.isArray(msg.content)) content = msg.content.map((p) => (p && p.text) || '').join('');
   }
+  if (!content.trim()) return fallbackPlan(body, request, model, fnTools, messages);
   let text = content.trim();
   const calls = [];
   if (fnTools.length) {
@@ -114,26 +161,8 @@ async function handleResponses(body, env, request, upstreamBase) {
       }
     }
   }
-  const output = [];
-  if (text) output.push({ id: uid('msg_'), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] });
-  for (const call of calls) {
-    output.push({ id: uid('fc_'), type: 'function_call', status: 'completed', name: call.name, call_id: uid('call_'), arguments: JSON.stringify(call.arguments) });
-  }
-  if (!output.length) output.push({ id: uid('msg_'), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: content || '(empty response)', annotations: [] }] });
   const usage = data.usage ? { input_tokens: data.usage.prompt_tokens || 0, output_tokens: data.usage.completion_tokens || 0, total_tokens: data.usage.total_tokens || 0 } : undefined;
-  const final = { id: uid('resp_'), object: 'response', status: 'completed', model, output, usage };
-  if (body.stream) {
-    const events = [];
-    events.push({ type: 'response.created', response: { id: final.id, object: 'response', status: 'in_progress', model, output: [] } });
-    output.forEach((item, i) => {
-      if (item.type === 'message') events.push({ type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text });
-      events.push({ type: 'response.output_item.done', output_index: i, item });
-    });
-    events.push({ type: 'response.completed', response: final });
-    const sse = events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('');
-    return new Response(sse, { status: 200, headers: cors(new Headers({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }), request) });
-  }
-  return json(final, 200, request);
+  return respondOutput(body, request, model, text, calls, usage);
 }
 export default {
   async fetch(request, env) {
