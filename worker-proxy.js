@@ -36,3 +36,4 @@ export default {
     return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: out });
   }
 };
+// img-api-proxy for img.wangmeng.store
