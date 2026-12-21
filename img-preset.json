@@ -1,0 +1,35 @@
+{
+  "profiles": [
+    {
+      "id": "default-openai",
+      "isDefault": true,
+      "name": "img-wangmeng",
+      "description": "图像配置：在 API Key 中填访问密码。Agent 混合模式还需在 img-wangmeng-text 配置中填同一访问密码。",
+      "provider": "openai",
+      "baseUrl": "https://img.wangmeng.store/api/v1",
+      "apiMode": "images",
+      "model": "gpt-image-2,gpt-image-2.5-flare,gpt-image-2.5-sunburst,gpt-image-2.6,gpt-image-2.6-flare,gpt-image-2.6-sunburst",
+      "streamImages": true,
+      "streamPartialImages": 3,
+      "timeout": 600
+    },
+    {
+      "id": "img-wangmeng-text",
+      "name": "img-wangmeng-text",
+      "description": "Agent 文本配置：在 API Key 中填与图像配置相同的访问密码。",
+      "provider": "openai",
+      "baseUrl": "https://img.wangmeng.store/api/v1",
+      "apiMode": "responses",
+      "model": "gpt-6.1-sol,gpt-6.2-sol,gpt-6.1,gpt-6.1-mini,gpt-6.1-nano",
+      "imageGenerationModel": "gpt-image-2",
+      "streamImages": true,
+      "streamPartialImages": 3,
+      "timeout": 600
+    }
+  ],
+  "agent": {
+    "apiConfigMode": "hybrid",
+    "textProfileId": "img-wangmeng-text",
+    "imageProfileId": "default-openai"
+  }
+}
